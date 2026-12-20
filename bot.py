@@ -1,7 +1,7 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
@@ -11,9 +11,6 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = os.getenv("MONGO_DB_NAME", "albion_bot")
 PORT = int(os.getenv("PORT", 10000))
-
-if not MONGO_URI:
-    raise ValueError("Defina a variável MONGO_URI.")
 
 # --- BANCO DE DADOS (MONGODB) ---
 mongo_client = MongoClient(MONGO_URI)
@@ -49,7 +46,6 @@ class BotAlbion(commands.Bot):
     async def setup_hook(self):
         await self.tree.sync()
 
-        # Reconecta views persistentes de eventos abertos no MongoDB
         for doc in col_events.find({"aberta": True}):
             view = PartyView.from_doc(doc)
             self.add_view(view, message_id=doc["_id"])
@@ -228,9 +224,9 @@ class PartyView(discord.ui.View):
                 return
 
             ja_na_pt = False
-            for role in self.roles_map:
-                if user_id in self.roles_map[role]:
-                    self.roles_map[role].remove(user_id)
+            for r in self.roles_map:
+                if user_id in self.roles_map[r]:
+                    self.roles_map[r].remove(user_id)
                     ja_na_pt = True
 
             if not ja_na_pt and self.total_players() >= self.max_players:
@@ -270,7 +266,9 @@ class PartyView(discord.ui.View):
             return
 
         self.aberta = False
-        participantes = {uid for lista in self.roles_map.values() for uid in lista}
+        participantes = {
+            uid for lista in self.roles_map.values() for uid in lista
+        }
 
         col_events.update_one(
             {"_id": self.message_id}, {"$set": {"aberta": False}}
@@ -317,7 +315,7 @@ class PartyView(discord.ui.View):
             if not users:
                 linhas_pt.append(f"• **{role}:** `Vago`")
             else:
-                mencoes = ", ".join(f"<@{user_id}>" for user_id in users)
+                mencoes = ", ".join(f"<@{u}>" for u in users)
                 linhas_pt.append(f"• **{role}:** {mencoes}")
 
         embed.add_field(
@@ -353,7 +351,7 @@ async def publicar_evento(
         if canal:
             target_channel = canal
 
-    roles_map = {role: [] for role in roles}
+    roles_map = {r: [] for r in roles}
     view = PartyView(
         message_id=None,
         guild_id=interaction.guild_id,
@@ -431,6 +429,87 @@ async def reset_temporada(interaction: discord.Interaction):
     )
 
 
+# --- REMOVER PONTOS DE UM JOGADOR (ADMIN) ---
+@bot.tree.command(
+    name="remover-pontos",
+    description="Remove pontos de temporada de um jogador específico (apenas Admins)",
+)
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    jogador="Membro do qual você quer remover pontos",
+    quantidade="Quantidade de pontos a remover",
+)
+async def remover_pontos(
+    interaction: discord.Interaction,
+    jogador: discord.Member,
+    quantidade: int,
+):
+    if quantidade <= 0:
+        await interaction.response.send_message(
+            "A quantidade precisa ser maior que 0.", ephemeral=True
+        )
+        return
+
+    doc = col_points.find_one(
+        {"guild_id": interaction.guild_id, "user_id": jogador.id}
+    )
+    if not doc or doc.get("pontos", 0) <= 0:
+        await interaction.response.send_message(
+            f"{jogador.mention} não tem pontos registrados nesta temporada.",
+            ephemeral=True,
+        )
+        return
+
+    pontos_atuais = doc.get("pontos", 0)
+    novos_pontos = max(0, pontos_atuais - quantidade)
+
+    col_points.update_one(
+        {"guild_id": interaction.guild_id, "user_id": jogador.id},
+        {"$set": {"pontos": novos_pontos}},
+    )
+
+    await interaction.response.send_message(
+        f"✅ Removidos **{pontos_atuais - novos_pontos} ponto(s)** de {jogador.mention}. "
+        f"Saldo atual: **{novos_pontos} pts**.",
+        ephemeral=True,
+    )
+
+
+# --- ADICIONAR PONTOS A UM JOGADOR (ADMIN) ---
+@bot.tree.command(
+    name="adicionar-pontos",
+    description="Adiciona pontos de temporada a um jogador específico (apenas Admins)",
+)
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    jogador="Membro que vai receber os pontos",
+    quantidade="Quantidade de pontos a adicionar",
+)
+async def adicionar_pontos(
+    interaction: discord.Interaction,
+    jogador: discord.Member,
+    quantidade: int,
+):
+    if quantidade <= 0:
+        await interaction.response.send_message(
+            "A quantidade precisa ser maior que 0.", ephemeral=True
+        )
+        return
+
+    doc = col_points.find_one_and_update(
+        {"guild_id": interaction.guild_id, "user_id": jogador.id},
+        {"$inc": {"pontos": quantidade}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+
+    await interaction.response.send_message(
+        f"✅ Adicionados **{quantidade} ponto(s)** para {jogador.mention}. "
+        f"Saldo atual: **{doc['pontos']} pts**.",
+        ephemeral=True,
+    )
+
+
 # --- TEMPLATES ---
 @bot.tree.command(
     name="criar-template",
@@ -453,7 +532,7 @@ async def criar_template(
     qtd_players: int = 5,
     pontos: int = 1,
 ):
-    lista_roles = [role.strip() for role in roles.split(",") if role.strip()]
+    lista_roles = [r.strip() for r in roles.split(",") if r.strip()]
     if not lista_roles:
         await interaction.response.send_message(
             "Informe pelo menos uma role separada por vírgula.", ephemeral=True
@@ -488,10 +567,10 @@ async def criar_template(
 async def template_autocomplete(interaction: discord.Interaction, current: str):
     docs = col_templates.find({"guild_id": interaction.guild_id})
     return [
-        app_commands.Choice(name=f"{doc['titulo']} ({doc['nome']})", value=doc["nome"])
-        for doc in docs
-        if current.lower() in doc["nome"].lower()
-        or current.lower() in doc["titulo"].lower()
+        app_commands.Choice(name=f"{d['titulo']} ({d['nome']})", value=d["nome"])
+        for d in docs
+        if current.lower() in d["nome"].lower()
+        or current.lower() in d["titulo"].lower()
     ][:25]
 
 
@@ -563,7 +642,7 @@ async def evento_personalizado(
     descricao: str = "Evento personalizado aberto!",
     pontos: int = 1,
 ):
-    lista_roles = [role.strip() for role in roles.split(",") if role.strip()]
+    lista_roles = [r.strip() for r in roles.split(",") if r.strip()]
     if not lista_roles:
         await interaction.response.send_message(
             "Informe pelo menos uma role separada por vírgula.", ephemeral=True
@@ -592,8 +671,8 @@ async def listar_templates(interaction: discord.Interaction):
         )
         return
     linhas = [
-        f"• **`{doc['nome']}`** — {doc['titulo']} ({doc['max_players']} vagas, +{doc.get('pontos', 1)} pts)"
-        for doc in docs
+        f"• **`{d['nome']}`** — {d['titulo']} ({d['max_players']} vagas, +{d.get('pontos', 1)} pts)"
+        for d in docs
     ]
     await interaction.response.send_message("\n".join(linhas), ephemeral=True)
 
@@ -632,10 +711,10 @@ async def ranking(interaction: discord.Interaction):
 
     medalhas = ["🥇", "🥈", "🥉"]
     linhas = []
-    for i, doc in enumerate(docs):
+    for i, d in enumerate(docs):
         prefixo = medalhas[i] if i < 3 else f"**{i + 1}.**"
         linhas.append(
-            f"{prefixo} <@{doc['user_id']}> — **{doc['pontos']} pts** ({doc['eventos_concluidos']} eventos)"
+            f"{prefixo} <@{d['user_id']}> — **{d['pontos']} pts** ({d['eventos_concluidos']} eventos)"
         )
 
     embed = discord.Embed(
@@ -647,7 +726,7 @@ async def ranking(interaction: discord.Interaction):
 
 
 if __name__ == "__main__":
-    if not TOKEN:
-        raise ValueError("Defina a variável DISCORD_TOKEN no Render.")
+    if not TOKEN or not MONGO_URI:
+        raise ValueError("Defina as variáveis DISCORD_TOKEN e MONGO_URI no Render.")
     threading.Thread(target=start_health_server, daemon=True).start()
     bot.run(TOKEN)
