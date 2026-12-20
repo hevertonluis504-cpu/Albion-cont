@@ -4,6 +4,7 @@ from discord.ext import commands
 from pymongo import MongoClient, ReturnDocument
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import re
 import threading
 import os
 
@@ -20,6 +21,18 @@ col_templates = db["templates"]
 col_events = db["events"]
 col_points = db["season_points"]
 col_config = db["guild_config"]
+
+# Regex para emojis customizados do Discord: <:nome:id> ou <a:nome:id>
+CUSTOM_EMOJI_RE = re.compile(r"(<a?:[a-zA-Z0-9_]+:\d+>)")
+
+
+def _separar_emoji_e_texto(texto: str):
+    match = CUSTOM_EMOJI_RE.search(texto)
+    if match:
+        emoji_str = match.group(1)
+        label = texto.replace(emoji_str, "").strip()
+        return emoji_str, label or "Role"
+    return None, texto.strip()
 
 
 # --- SERVIDOR HTTP SIMPLES PARA O RENDER ---
@@ -174,8 +187,10 @@ class PartyView(discord.ui.View):
             return
 
         for idx, role in enumerate(list(self.roles_map.keys())[:20]):
+            emoji_obj, label_txt = _separar_emoji_e_texto(role)
             btn = discord.ui.Button(
-                label=role[:80],
+                label=label_txt[:80],
+                emoji=emoji_obj,
                 style=discord.ButtonStyle.secondary,
                 custom_id=f"albion_role_{self.message_id or 0}_{idx}",
             )
@@ -518,7 +533,7 @@ async def adicionar_pontos(
 @app_commands.describe(
     nome="Nome curto (ex: dg-grupo)",
     titulo="Título no topo do card (ex: DG de Grupo)",
-    roles="Cargos separados por vírgula (ex: Tank, Healer, Suporte, DPS Mana, DPS)",
+    roles="Cargos separados por vírgula (ex: <:tank:123> Tank, <:healer:456> Healer)",
     build_padrao="Build/Tier padrão (ex: T7, 1300 IP)",
     qtd_players="Quantidade padrão de vagas",
     pontos="Pontos de temporada ao encerrar (padrão: 1)",
@@ -623,7 +638,7 @@ async def abrir(
 )
 @app_commands.describe(
     titulo="Título do evento (ex: Roaming AVA)",
-    roles="Cargos separados por vírgula (ex: Tank, Healer, Suporte, DPS)",
+    roles="Cargos separados por vírgula (ex: <:tank:123> Tank, <:healer:456> Healer)",
     cidade="Cidade ou portal de saída",
     build="Build/Tier exigido (ex: T8 / 1400 IP)",
     horario="Data e horário",
